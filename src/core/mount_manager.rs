@@ -1,23 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc::Sender;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 
 use super::config::{augmented_path_env, resolve_binary, resolve_fusermount_binary};
 
+const STDERR_RING_CAPACITY: usize = 50;
+const FUSE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MountOptions {
     pub read_only: bool,
     pub network_mode: bool,
+    pub intercept_gdocs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,15 +37,31 @@ pub struct MountResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug)]
+struct ManagedMount {
+    child: Child,
+    rc_url: Option<String>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountProbe {
+    NotInProcMounts,
+    Healthy,
+    Unhealthy,
+    TimedOut,
+}
+
 /// Manages FUSE mounts (`rclone mount`), zombie detection, and `fusermount -uz` cleanup.
 #[derive(Debug)]
 pub struct MountManager {
     mount_root: PathBuf,
     vfs_cache_dir: PathBuf,
     rclone_conf: PathBuf,
-    processes: HashMap<String, Child>,
-    rc_urls: HashMap<String, String>,
-    gdoc_tx: Option<UnboundedSender<(String, String)>>,
+    mounts: HashMap<String, ManagedMount>,
+    mounting: HashSet<String>,
+    shutting_down: Arc<AtomicBool>,
+    gdoc_tx: Option<Sender<(String, String)>>,
 }
 
 impl MountManager {
@@ -46,18 +70,26 @@ impl MountManager {
             mount_root,
             vfs_cache_dir,
             rclone_conf,
-            processes: HashMap::new(),
-            rc_urls: HashMap::new(),
+            mounts: HashMap::new(),
+            mounting: HashSet::new(),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             gdoc_tx: None,
         }
     }
 
-    pub fn set_gdoc_sender(&mut self, tx: UnboundedSender<(String, String)>) {
+    pub fn set_gdoc_sender(&mut self, tx: Sender<(String, String)>) {
         self.gdoc_tx = Some(tx);
     }
 
     pub fn active_rc_urls(&self) -> Vec<String> {
-        self.rc_urls.values().cloned().collect()
+        self.mounts
+            .values()
+            .filter_map(|m| m.rc_url.clone())
+            .collect()
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
     }
 
     pub fn set_mount_root(&mut self, mount_root: PathBuf) {
@@ -88,6 +120,25 @@ impl MountManager {
         false
     }
 
+    /// Extracts all active mount targets from `/proc/mounts` located strictly under `mount_root`.
+    pub fn extract_mount_points_under_root(
+        mount_root: &Path,
+        proc_mounts_content: &str,
+    ) -> Vec<PathBuf> {
+        let mut targets = Vec::new();
+        for line in proc_mounts_content.lines() {
+            let mut parts = line.split_whitespace();
+            let _source = parts.next();
+            if let Some(raw_target) = parts.next() {
+                let path = PathBuf::from(raw_target.replace("\\040", " "));
+                if path != mount_root && path.starts_with(mount_root) {
+                    targets.push(path);
+                }
+            }
+        }
+        targets
+    }
+
     /// Checks if `mount_point` is actively mounted and readable (not a broken `ENOTCONN` zombie).
     pub fn is_mounted_system(mount_point: &Path) -> bool {
         let Ok(content) = fs::read_to_string("/proc/mounts") else {
@@ -96,7 +147,41 @@ impl MountManager {
         if !Self::is_mounted_in_proc_mounts(mount_point, &content) {
             return false;
         }
-        fs::read_dir(mount_point).is_ok()
+        fs::metadata(mount_point).is_ok()
+    }
+
+    async fn probe_mount_health(mount_point: &Path, probe_timeout: Duration) -> MountProbe {
+        let Ok(content) = tokio::fs::read_to_string("/proc/mounts").await else {
+            return MountProbe::NotInProcMounts;
+        };
+        if !Self::is_mounted_in_proc_mounts(mount_point, &content) {
+            return MountProbe::NotInProcMounts;
+        }
+        let mp = mount_point.to_path_buf();
+        match timeout(
+            probe_timeout,
+            tokio::task::spawn_blocking(move || fs::metadata(&mp).is_ok()),
+        )
+        .await
+        {
+            Ok(Ok(true)) => MountProbe::Healthy,
+            Ok(Ok(false)) | Ok(Err(_)) => MountProbe::Unhealthy,
+            Err(_) => {
+                warn!(
+                    "FUSE metadata probe timed out for {}",
+                    mount_point.display()
+                );
+                MountProbe::TimedOut
+            }
+        }
+    }
+
+    /// Non-blocking check for whether `mount_point` is mounted and responsive.
+    pub async fn is_mounted_system_async(mount_point: &Path) -> bool {
+        matches!(
+            Self::probe_mount_health(mount_point, FUSE_PROBE_TIMEOUT).await,
+            MountProbe::Healthy
+        )
     }
 
     /// Builds the `rclone mount` CLI arguments.
@@ -134,36 +219,72 @@ impl MountManager {
             args.push("--read-only".to_string());
         }
 
+        if opts.intercept_gdocs && self.gdoc_tx.is_some() {
+            args.push("--log-level=DEBUG".to_string());
+        }
+
         args
     }
 
     /// Forces a lazy unmount (`fusermount -uz`) and removes the directory only if empty.
     pub fn cleanup_zombie(&self, mount_point: &Path) {
-        let fusermount = resolve_fusermount_binary();
         info!(
             "Cleaning up potential zombie mount at {}",
             mount_point.display()
         );
 
-        let _ = StdCommand::new(fusermount)
-            .args(["-uz"])
-            .arg(mount_point)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_fusermount_uz_sync(mount_point);
 
-        if mount_point.exists() && !Self::is_mounted_system(mount_point) {
-            if Self::remove_empty_dirs_bottom_up(mount_point) {
-                info!(
-                    "Removed stale empty mount directory {}",
-                    mount_point.display()
-                );
-            } else {
-                warn!(
-                    "Could not remove stale mount directory {} (contains files)",
-                    mount_point.display()
-                );
-            }
+        if fs::read_to_string("/proc/mounts")
+            .is_ok_and(|content| Self::is_mounted_in_proc_mounts(mount_point, &content))
+        {
+            warn!(
+                "Mount point {} still present in /proc/mounts after fusermount -uz; skipping directory pruning",
+                mount_point.display()
+            );
+            return;
+        }
+
+        Self::prune_empty_mount_dir(mount_point);
+    }
+
+    async fn cleanup_zombie_async(mount_point: &Path) {
+        info!(
+            "Cleaning up potential zombie mount at {}",
+            mount_point.display()
+        );
+
+        let _ = run_fusermount_uz_async(mount_point).await;
+
+        if tokio::fs::read_to_string("/proc/mounts")
+            .await
+            .is_ok_and(|content| Self::is_mounted_in_proc_mounts(mount_point, &content))
+        {
+            warn!(
+                "Mount point {} still present in /proc/mounts after fusermount -uz; skipping directory pruning",
+                mount_point.display()
+            );
+            return;
+        }
+
+        let mp = mount_point.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || Self::prune_empty_mount_dir(&mp)).await;
+    }
+
+    fn prune_empty_mount_dir(mount_point: &Path) {
+        if fs::symlink_metadata(mount_point).is_err() {
+            return;
+        }
+        if Self::remove_empty_dirs_bottom_up(mount_point) {
+            info!(
+                "Removed stale empty mount directory {}",
+                mount_point.display()
+            );
+        } else {
+            warn!(
+                "Could not remove stale mount directory {} (contains files)",
+                mount_point.display()
+            );
         }
     }
 
@@ -202,23 +323,43 @@ impl MountManager {
     pub fn cleanup_all(&mut self) {
         info!("Performing global mount cleanup...");
 
-        self.rc_urls.clear();
-        for (remote, mut child) in self.processes.drain() {
+        let mount_root = self.mount_root.clone();
+        for (remote, mut managed) in self.mounts.drain() {
             info!("Terminating managed rclone mount for {remote}...");
-            let _ = child.start_kill();
-            let _ = child.try_wait();
+            if let Some(handle) = managed.stderr_task.take() {
+                handle.abort();
+            }
+            let _ = run_fusermount_uz_sync(&mount_root.join(&remote));
+            let _ = managed.child.start_kill();
+            let _ = managed.child.try_wait();
+        }
+
+        if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
+            for target in Self::extract_mount_points_under_root(&self.mount_root, &proc_mounts) {
+                self.cleanup_zombie(&target);
+            }
         }
 
         if !self.mount_root.exists() {
             return;
         }
 
+        let proc_mounts = fs::read_to_string("/proc/mounts").ok();
         match fs::read_dir(&self.mount_root) {
             Ok(entries) => {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_dir() {
+                    let in_proc_mounts = proc_mounts
+                        .as_deref()
+                        .is_some_and(|c| Self::is_mounted_in_proc_mounts(&path, c));
+                    if in_proc_mounts {
                         self.cleanup_zombie(&path);
+                        continue;
+                    }
+                    match entry.file_type() {
+                        Ok(ft) if ft.is_dir() => self.cleanup_zombie(&path),
+                        Err(_) => self.cleanup_zombie(&path),
+                        Ok(_) => {}
                     }
                 }
             }
@@ -231,15 +372,73 @@ impl MountManager {
         }
     }
 
-    /// Launches a supervised `rclone mount` process and waits up to 30s for confirmation.
+    /// Launches a supervised `rclone mount` process and waits up to 30s for confirmation without holding the manager lock.
     pub async fn mount_remote(
-        &mut self,
+        manager: &Arc<AsyncMutex<Self>>,
         remote_name: &str,
         opts: MountOptions,
     ) -> Result<MountResult> {
-        let mount_point = self.get_mount_point(remote_name);
+        let (mount_point, vfs_cache_dir, base_args, gdoc_tx, shutting_down) = {
+            let mut mgr = manager.lock().await;
+            let mount_point = mgr.get_mount_point(remote_name);
+            if mgr.shutting_down.load(Ordering::SeqCst) {
+                return Ok(MountResult {
+                    success: false,
+                    already_mounted: false,
+                    mount_point,
+                    remote_name: remote_name.to_string(),
+                    error: Some("Application is shutting down".to_string()),
+                });
+            }
+            if !mgr.mounting.insert(remote_name.to_string()) {
+                return Ok(MountResult {
+                    success: false,
+                    already_mounted: false,
+                    mount_point,
+                    remote_name: remote_name.to_string(),
+                    error: Some(format!("Mount already in progress for {remote_name}")),
+                });
+            }
+            let args = mgr.build_mount_args(remote_name, &mount_point, opts);
+            let gdoc_tx = if opts.intercept_gdocs {
+                mgr.gdoc_tx.clone()
+            } else {
+                None
+            };
+            (
+                mount_point,
+                mgr.vfs_cache_dir.clone(),
+                args,
+                gdoc_tx,
+                Arc::clone(&mgr.shutting_down),
+            )
+        };
 
-        if Self::is_mounted_system(&mount_point) {
+        let outcome = Self::mount_remote_unlocked(
+            manager,
+            remote_name,
+            mount_point,
+            vfs_cache_dir,
+            base_args,
+            gdoc_tx,
+            shutting_down,
+        )
+        .await;
+
+        manager.lock().await.mounting.remove(remote_name);
+        outcome
+    }
+
+    async fn mount_remote_unlocked(
+        manager: &Arc<AsyncMutex<Self>>,
+        remote_name: &str,
+        mount_point: PathBuf,
+        vfs_cache_dir: PathBuf,
+        base_args: Vec<String>,
+        gdoc_tx: Option<Sender<(String, String)>>,
+        shutting_down: Arc<AtomicBool>,
+    ) -> Result<MountResult> {
+        if Self::is_mounted_system_async(&mount_point).await {
             info!("Skipping mount for {remote_name}: already mounted.");
             return Ok(MountResult {
                 success: true,
@@ -250,19 +449,18 @@ impl MountManager {
             });
         }
 
-        self.cleanup_zombie(&mount_point);
-        fs::create_dir_all(&mount_point)
+        Self::cleanup_zombie_async(&mount_point).await;
+        tokio::fs::create_dir_all(&mount_point)
+            .await
             .with_context(|| format!("Failed to create mount point {}", mount_point.display()))?;
-        fs::create_dir_all(&self.vfs_cache_dir).with_context(|| {
-            format!(
-                "Failed to create VFS cache dir {}",
-                self.vfs_cache_dir.display()
-            )
-        })?;
+        tokio::fs::create_dir_all(&vfs_cache_dir)
+            .await
+            .with_context(|| {
+                format!("Failed to create VFS cache dir {}", vfs_cache_dir.display())
+            })?;
 
         let rclone_bin = resolve_binary("rclone");
-        let mut args = self.build_mount_args(remote_name, &mount_point, opts);
-        args.push("--log-level=DEBUG".to_string());
+        let mut args = base_args;
         let rc_addr = allocate_loopback_rc_addr();
         if let Some(ref addr) = rc_addr {
             args.extend([
@@ -283,64 +481,94 @@ impl MountManager {
             .spawn()
             .with_context(|| format!("Failed to spawn rclone mount for {remote_name}"))?;
 
-        let mut stderr_pipe = child.stderr.take();
-        self.processes.insert(remote_name.to_string(), child);
+        let capture_errors = Arc::new(AtomicBool::new(true));
+        let recent_errors = Arc::new(StdMutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY)));
+        let mut stderr_task = child.stderr.take().map(|pipe| {
+            spawn_stderr_drain(
+                pipe,
+                remote_name.to_string(),
+                gdoc_tx,
+                Arc::clone(&capture_errors),
+                Arc::clone(&recent_errors),
+            )
+        });
 
+        let mut probe_timeouts = 0u8;
         for step in 1..=30 {
             sleep(Duration::from_secs(1)).await;
 
-            if Self::is_mounted_system(&mount_point) {
-                info!("Mount confirmed for {remote_name} after {step}s");
-                if let Some(addr) = rc_addr {
-                    self.rc_urls
-                        .insert(remote_name.to_string(), format!("http://{addr}"));
-                }
-                if let Some(pipe) = stderr_pipe.take() {
-                    let gdoc_tx = self.gdoc_tx.clone();
-                    let remote = remote_name.to_string();
-                    let mnt = mount_point.clone();
-                    // Drain stderr line-by-line to prevent EPIPE and intercept zero-byte Google Doc reads.
-                    tokio::spawn(async move {
-                        let mut lines = BufReader::new(pipe).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            if let Some(ref tx) = gdoc_tx
-                                && let Some(rel_path) = parse_zero_read_gdoc_path(&line)
-                                && tokio::fs::metadata(mnt.join(&rel_path))
-                                    .await
-                                    .is_ok_and(|m| m.len() == 0)
-                            {
-                                let _ = tx.send((remote.clone(), rel_path));
-                            }
-                        }
-                    });
-                }
+            if shutting_down.load(Ordering::SeqCst) {
+                Self::abort_unregistered_mount(&mut child, &mut stderr_task, &mount_point).await;
                 return Ok(MountResult {
-                    success: true,
+                    success: false,
                     already_mounted: false,
                     mount_point,
                     remote_name: remote_name.to_string(),
-                    error: None,
+                    error: Some("Mount aborted due to shutdown".to_string()),
                 });
             }
 
-            let exited = {
-                let proc_ref = self.processes.get_mut(remote_name);
-                match proc_ref {
-                    Some(c) => c.try_wait()?,
-                    None => None,
+            match Self::probe_mount_health(&mount_point, FUSE_PROBE_TIMEOUT).await {
+                MountProbe::Healthy => {
+                    info!("Mount confirmed for {remote_name} after {step}s");
+                    capture_errors.store(false, Ordering::Relaxed);
+                    if let Ok(mut ring) = recent_errors.lock() {
+                        ring.clear();
+                    }
+                    let rc_url = rc_addr.map(|addr| format!("http://{addr}"));
+                    let mut mgr = manager.lock().await;
+                    mgr.mounting.remove(remote_name);
+                    if mgr.shutting_down.load(Ordering::SeqCst) {
+                        drop(mgr);
+                        Self::abort_unregistered_mount(&mut child, &mut stderr_task, &mount_point)
+                            .await;
+                        return Ok(MountResult {
+                            success: false,
+                            already_mounted: false,
+                            mount_point,
+                            remote_name: remote_name.to_string(),
+                            error: Some("Mount aborted due to shutdown".to_string()),
+                        });
+                    }
+                    mgr.mounts.insert(
+                        remote_name.to_string(),
+                        ManagedMount {
+                            child,
+                            rc_url,
+                            stderr_task: stderr_task.take(),
+                        },
+                    );
+                    return Ok(MountResult {
+                        success: true,
+                        already_mounted: false,
+                        mount_point,
+                        remote_name: remote_name.to_string(),
+                        error: None,
+                    });
                 }
-            };
+                MountProbe::TimedOut => {
+                    probe_timeouts += 1;
+                    if probe_timeouts >= 2 {
+                        warn!("Aborting mount for {remote_name}: FUSE probe timed out repeatedly");
+                        break;
+                    }
+                }
+                MountProbe::NotInProcMounts | MountProbe::Unhealthy => {}
+            }
 
-            if let Some(status) = exited {
-                self.processes.remove(remote_name);
-                let mut err_buf = String::new();
-                if let Some(mut pipe) = stderr_pipe.take() {
-                    let _ = pipe.read_to_string(&mut err_buf).await;
+            if let Some(status) = child.try_wait()? {
+                if let Some(mut handle) = stderr_task.take()
+                    && timeout(Duration::from_millis(500), &mut handle)
+                        .await
+                        .is_err()
+                {
+                    handle.abort();
                 }
-                let err_msg = if err_buf.trim().is_empty() {
+                let tail = collect_recent_errors(&recent_errors);
+                let err_msg = if tail.is_empty() {
                     format!("Process exited early with status {status}")
                 } else {
-                    err_buf.trim().to_string()
+                    tail
                 };
                 error!("Rclone mount failed for {remote_name}: {err_msg}");
                 return Ok(MountResult {
@@ -353,42 +581,156 @@ impl MountManager {
             }
         }
 
+        Self::abort_unregistered_mount(&mut child, &mut stderr_task, &mount_point).await;
+        let tail = collect_recent_errors(&recent_errors);
+        let base_msg = if probe_timeouts >= 2 {
+            "Mount point stopped responding during verification (FUSE timeout)"
+        } else {
+            "Mount launched but did not appear within 30s timeout"
+        };
+        let err_msg = if tail.is_empty() {
+            base_msg.to_string()
+        } else {
+            format!("{base_msg}: {tail}")
+        };
+        error!("Rclone mount failed for {remote_name}: {err_msg}");
         Ok(MountResult {
             success: false,
             already_mounted: false,
             mount_point,
             remote_name: remote_name.to_string(),
-            error: Some("Mount launched but did not appear within 30s timeout".to_string()),
+            error: Some(err_msg),
         })
     }
 
-    /// Cleanly terminates the managed process for `remote_name` and runs `fusermount -uz`.
-    pub async fn unmount_remote(&mut self, remote_name: &str) -> bool {
-        let mount_point = self.get_mount_point(remote_name);
+    async fn abort_unregistered_mount(
+        child: &mut Child,
+        stderr_task: &mut Option<JoinHandle<()>>,
+        mount_point: &Path,
+    ) {
+        if let Some(handle) = stderr_task.take() {
+            handle.abort();
+        }
+        let _ = child.start_kill();
+        let _ = timeout(Duration::from_secs(3), child.wait()).await;
+        let _ = run_fusermount_uz_async(mount_point).await;
+    }
+
+    /// Cleanly unmounts via `fusermount -uz`, then stops the managed process without holding the manager lock.
+    pub async fn unmount_remote(manager: &Arc<AsyncMutex<Self>>, remote_name: &str) -> bool {
+        let (mount_point, managed) = {
+            let mut mgr = manager.lock().await;
+            (
+                mgr.get_mount_point(remote_name),
+                mgr.mounts.remove(remote_name),
+            )
+        };
         info!("Unmounting {remote_name}...");
 
-        self.rc_urls.remove(remote_name);
-        if let Some(mut child) = self.processes.remove(remote_name) {
-            let _ = child.start_kill();
-            let _ = timeout(Duration::from_secs(5), child.wait()).await;
-        }
+        let unmount_ok = run_fusermount_uz_async(&mount_point).await;
 
-        let fusermount = resolve_fusermount_binary();
-        match Command::new(fusermount)
-            .args(["-uz"])
-            .arg(&mount_point)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-        {
-            Ok(status) => status.success(),
-            Err(err) => {
-                error!("fusermount failed for {remote_name}: {err}");
-                false
+        if let Some(mut managed) = managed {
+            if timeout(Duration::from_secs(2), managed.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = managed.child.start_kill();
+                let _ = timeout(Duration::from_secs(3), managed.child.wait()).await;
+            }
+            if let Some(handle) = managed.stderr_task.take() {
+                handle.abort();
             }
         }
+
+        unmount_ok
     }
+}
+
+fn run_fusermount_uz_sync(mount_point: &Path) -> bool {
+    let fusermount = resolve_fusermount_binary();
+    match StdCommand::new(fusermount)
+        .args(["-uz"])
+        .arg(mount_point)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(err) => {
+            error!("fusermount failed for {}: {err}", mount_point.display());
+            false
+        }
+    }
+}
+
+async fn run_fusermount_uz_async(mount_point: &Path) -> bool {
+    let fusermount = resolve_fusermount_binary();
+    match Command::new(fusermount)
+        .args(["-uz"])
+        .arg(mount_point)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+    {
+        Ok(status) => status.success(),
+        Err(err) => {
+            error!("fusermount failed for {}: {err}", mount_point.display());
+            false
+        }
+    }
+}
+
+fn collect_recent_errors(recent_errors: &Arc<StdMutex<VecDeque<String>>>) -> String {
+    let Ok(ring) = recent_errors.lock() else {
+        return String::new();
+    };
+    ring.iter().cloned().collect::<Vec<_>>().join("\n")
+}
+
+fn spawn_stderr_drain<R>(
+    pipe: R,
+    remote: String,
+    gdoc_tx: Option<Sender<(String, String)>>,
+    capture_errors: Arc<AtomicBool>,
+    recent_errors: Arc<StdMutex<VecDeque<String>>>,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::with_capacity(512);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    if capture_errors.load(Ordering::Relaxed)
+                        && let Ok(mut ring) = recent_errors.lock()
+                    {
+                        if ring.len() >= STDERR_RING_CAPACITY {
+                            ring.pop_front();
+                        }
+                        ring.push_back(line.as_ref().to_string());
+                    }
+                    if let Some(ref tx) = gdoc_tx
+                        && let Some(rel_path) = parse_zero_read_gdoc_path(line.as_ref())
+                    {
+                        let _ = tx.try_send((remote.clone(), rel_path));
+                    }
+                }
+                Err(err) => {
+                    warn!("Error reading rclone mount stderr for {remote}: {err}");
+                    break;
+                }
+            }
+        }
+    })
 }
 
 fn allocate_loopback_rc_addr() -> Option<String> {
@@ -426,6 +768,7 @@ pub fn parse_zero_read_gdoc_path(line: &str) -> Option<String> {
 
 impl Drop for MountManager {
     fn drop(&mut self) {
+        self.begin_shutdown();
         self.cleanup_all();
     }
 }
@@ -460,6 +803,7 @@ mod tests {
             MountOptions {
                 read_only: true,
                 network_mode: true,
+                intercept_gdocs: false,
             },
         );
         assert!(
@@ -468,6 +812,70 @@ mod tests {
                 .any(|w| w == ["--vfs-cache-mode", "minimal"])
         );
         assert!(safe_args.contains(&"--read-only".to_string()));
+        assert!(!safe_args.contains(&"--log-level=DEBUG".to_string()));
+    }
+
+    #[test]
+    fn enables_debug_log_only_for_drive_mounts_with_gdoc_sender() {
+        let mut mgr = MountManager::new(
+            PathBuf::from("/tmp/RcloneMounts"),
+            PathBuf::from("/tmp/vfs"),
+            PathBuf::from("/tmp/rclone.conf"),
+        );
+        let mp = mgr.get_mount_point("gdrive");
+
+        let without_sender = mgr.build_mount_args(
+            "gdrive",
+            &mp,
+            MountOptions {
+                intercept_gdocs: true,
+                ..MountOptions::default()
+            },
+        );
+        assert!(!without_sender.contains(&"--log-level=DEBUG".to_string()));
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        mgr.set_gdoc_sender(tx);
+
+        let non_drive = mgr.build_mount_args(
+            "s3remote",
+            &mp,
+            MountOptions {
+                intercept_gdocs: false,
+                ..MountOptions::default()
+            },
+        );
+        assert!(!non_drive.contains(&"--log-level=DEBUG".to_string()));
+
+        let drive_with_sender = mgr.build_mount_args(
+            "gdrive",
+            &mp,
+            MountOptions {
+                intercept_gdocs: true,
+                ..MountOptions::default()
+            },
+        );
+        assert!(drive_with_sender.contains(&"--log-level=DEBUG".to_string()));
+    }
+
+    #[test]
+    fn extracts_mount_points_under_root_from_proc_mounts() {
+        let root = Path::new("/home/user/RcloneMounts");
+        let proc_mounts = "\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n\
+rclone: /home/user/RcloneMounts fuse.rclone rw 0 0\n\
+gdrive: /home/user/RcloneMounts/ivan fuse.rclone rw,nosuid,nodev 0 0\n\
+work: /home/user/RcloneMounts/My\\040Drive fuse.rclone rw 0 0\n\
+other: /home/user/OtherMounts/gdrive fuse.rclone rw 0 0\n";
+
+        let extracted = MountManager::extract_mount_points_under_root(root, proc_mounts);
+        assert_eq!(
+            extracted,
+            vec![
+                PathBuf::from("/home/user/RcloneMounts/ivan"),
+                PathBuf::from("/home/user/RcloneMounts/My Drive"),
+            ]
+        );
     }
 
     #[test]
@@ -526,5 +934,120 @@ gdrive: /home/user/RcloneMounts/My\\040Drive fuse.rclone rw,nosuid,nodev 0 0\n";
 
         let non_gdoc_line = "2026/11/13 12:06:56 DEBUG : archive/backup.tar.gz(0xc000930380): >_readAt: n=0, err=EOF";
         assert_eq!(parse_zero_read_gdoc_path(non_gdoc_line), None);
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_handles_large_output_invalid_utf8_and_bounds_ring_buffer() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let capture_errors = Arc::new(AtomicBool::new(true));
+        let recent_errors = Arc::new(StdMutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY)));
+
+        // Write >256 KiB (>4x 64 KiB pipe buffer), >100 lines, invalid UTF-8 bytes, then a valid gdoc DEBUG line.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 130 ]; do printf 'line-%03d %02048d\\n' $i 0 >&2; i=$((i+1)); done; \
+                 printf 'bad-utf8-\\377\\376-line\\n' >&2; \
+                 printf '2026/12/01 10:00:00 DEBUG : docs/sheet.xlsx(0xc0001): >_readAt: n=0, err=EOF\\n' >&2",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh writer");
+
+        let pipe = child.stderr.take().expect("stderr pipe");
+        let drain_handle = spawn_stderr_drain(
+            pipe,
+            "gdrive".to_string(),
+            Some(tx),
+            Arc::clone(&capture_errors),
+            Arc::clone(&recent_errors),
+        );
+
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("writer must not deadlock on full stderr pipe")
+            .expect("wait status");
+        assert!(status.success());
+
+        timeout(Duration::from_secs(2), drain_handle)
+            .await
+            .expect("drain task finishes")
+            .expect("drain join");
+
+        let gdoc_event = rx.try_recv().expect("gdoc event after invalid utf8");
+        assert_eq!(
+            gdoc_event,
+            ("gdrive".to_string(), "docs/sheet.xlsx".to_string())
+        );
+
+        {
+            let ring = recent_errors.lock().expect("lock ring");
+            assert_eq!(ring.len(), STDERR_RING_CAPACITY);
+            assert!(
+                ring.back()
+                    .is_some_and(|last| last.contains("docs/sheet.xlsx"))
+            );
+        }
+
+        // Verify capture_errors = false skips recording lines.
+        let capture_disabled = Arc::new(AtomicBool::new(false));
+        let empty_errors = Arc::new(StdMutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY)));
+        let mut child2 = Command::new("/bin/sh")
+            .args(["-c", "echo 'ignored error line' >&2"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh writer 2");
+        let drain2 = spawn_stderr_drain(
+            child2.stderr.take().expect("stderr pipe 2"),
+            "gdrive".to_string(),
+            None,
+            capture_disabled,
+            Arc::clone(&empty_errors),
+        );
+        assert!(child2.wait().await.expect("wait 2").success());
+        drain2.await.expect("drain 2");
+        assert!(empty_errors.lock().expect("lock empty").is_empty());
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_does_not_block_when_gdoc_channel_is_full() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let capture_errors = Arc::new(AtomicBool::new(false));
+        let recent_errors = Arc::new(StdMutex::new(VecDeque::new()));
+
+        // Emit >128 KiB of matching Google Doc debug lines with a full capacity-1 channel and no consumer.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 1400 ]; do \
+                 printf '2026/12/01 10:00:00 DEBUG : folder/doc_%04d.docx(0xc0001): >_readAt: n=0, err=EOF\\n' $i >&2; \
+                 i=$((i+1)); done",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh gdoc flood");
+
+        let pipe = child.stderr.take().expect("stderr pipe");
+        let drain_handle = spawn_stderr_drain(
+            pipe,
+            "gdrive".to_string(),
+            Some(tx),
+            capture_errors,
+            recent_errors,
+        );
+
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("writer must not block when gdoc channel is full")
+            .expect("wait status");
+        assert!(status.success());
+
+        timeout(Duration::from_secs(2), drain_handle)
+            .await
+            .expect("drain task finishes")
+            .expect("drain join");
     }
 }
