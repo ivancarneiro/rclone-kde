@@ -49,6 +49,7 @@ pub struct AppController {
     activity_history: Arc<Mutex<Vec<ActivityRecord>>>,
     seen_transferred: Arc<Mutex<HashSet<(String, String)>>>,
     gdoc_cooldowns: Arc<Mutex<HashMap<(String, String), Instant>>>,
+    remote_types: Arc<Mutex<HashMap<String, String>>>,
     ephemeral_tasks: Arc<Mutex<Vec<SyncTask>>>,
     next_ephemeral_id: Arc<AtomicU32>,
     http_google: reqwest::Client,
@@ -98,6 +99,7 @@ impl AppController {
             activity_history: Arc::new(Mutex::new(Vec::new())),
             seen_transferred: Arc::new(Mutex::new(HashSet::new())),
             gdoc_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            remote_types: Arc::new(Mutex::new(HashMap::new())),
             ephemeral_tasks: Arc::new(Mutex::new(Vec::new())),
             next_ephemeral_id: Arc::new(AtomicU32::new(900_000)),
             http_google,
@@ -112,7 +114,7 @@ impl AppController {
         mut instance_rx: mpsc::Receiver<InstanceCommand>,
     ) {
         let weak = window.as_weak();
-        let (gdoc_tx, mut gdoc_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let (gdoc_tx, mut gdoc_rx) = mpsc::channel::<(String, String)>(64);
 
         // Populate initial synchronous UI state and wire Google Docs FUSE interception channel
         self.runtime.block_on(async {
@@ -164,6 +166,7 @@ impl AppController {
                         MountOptions {
                             read_only,
                             network_mode,
+                            ..MountOptions::default()
                         },
                         false,
                     )
@@ -686,6 +689,7 @@ impl AppController {
         drop(tasks);
 
         let mut mounts = self.mounts.lock().await;
+        mounts.begin_shutdown();
         mounts.cleanup_all();
     }
 
@@ -786,6 +790,15 @@ impl AppController {
 
         let active_mounts = self.client.list_mounts().await.unwrap_or_default();
         let config_dump = self.client.config_dump().await.unwrap_or_default();
+        {
+            let mut types = self.remote_types.lock().await;
+            types.clear();
+            for (name, cfg) in &config_dump {
+                if let Some(t) = cfg.get("type").and_then(|v| v.as_str()) {
+                    types.insert(name.clone(), t.to_string());
+                }
+            }
+        }
         let reconnect_map = self.reconnecting.lock().await.clone();
 
         let mut cards = Vec::with_capacity(remote_names.len());
@@ -801,7 +814,7 @@ impl AppController {
             let is_mounted_api = active_mounts
                 .iter()
                 .any(|m| m.fs.contains(&fs_str) || m.fs.contains(name));
-            let is_mounted_sys = MountManager::is_mounted_system(&mount_point);
+            let is_mounted_sys = MountManager::is_mounted_system_async(&mount_point).await;
             let is_mounted = is_mounted_api || is_mounted_sys;
 
             let remote_type = config_dump
@@ -939,6 +952,22 @@ impl AppController {
             .map(ToString::to_string)
     }
 
+    async fn is_drive_remote(&self, remote_name: &str) -> bool {
+        if let Some(t) = self.remote_types.lock().await.get(remote_name).cloned() {
+            return t == "drive";
+        }
+        if let Ok(dump) = self.client.config_dump().await {
+            let mut types = self.remote_types.lock().await;
+            for (name, cfg) in &dump {
+                if let Some(t) = cfg.get("type").and_then(|v| v.as_str()) {
+                    types.insert(name.clone(), t.to_string());
+                }
+            }
+            return types.get(remote_name).is_some_and(|t| t == "drive");
+        }
+        false
+    }
+
     async fn mount_remote(
         self: &Arc<Self>,
         weak: &slint::Weak<AppWindow>,
@@ -946,10 +975,9 @@ impl AppController {
         opts: MountOptions,
         silent: bool,
     ) {
-        let result = {
-            let mut mounts = self.mounts.lock().await;
-            mounts.mount_remote(remote_name, opts).await
-        };
+        let mut opts = opts;
+        opts.intercept_gdocs = self.is_drive_remote(remote_name).await;
+        let result = MountManager::mount_remote(&self.mounts, remote_name, opts).await;
 
         match result {
             Ok(res) if res.success => {
@@ -980,10 +1008,7 @@ impl AppController {
     }
 
     async fn unmount_remote(self: &Arc<Self>, weak: &slint::Weak<AppWindow>, remote_name: &str) {
-        let ok = {
-            let mut mounts = self.mounts.lock().await;
-            mounts.unmount_remote(remote_name).await
-        };
+        let ok = MountManager::unmount_remote(&self.mounts, remote_name).await;
         if ok {
             send_notification(
                 "Drive Unmounted",
@@ -1603,7 +1628,26 @@ impl AppController {
             {
                 return;
             }
+            if cooldowns.len() > 256 {
+                cooldowns.retain(|_, ts| ts.elapsed() < Duration::from_secs(60));
+            }
             cooldowns.insert(key, Instant::now());
+        }
+
+        let mount_point = {
+            let mounts = self.mounts.lock().await;
+            mounts.get_mount_point(&remote_name)
+        };
+        let mounted_file = mount_point.join(&rel_path);
+        let is_zero_byte =
+            tokio::time::timeout(Duration::from_secs(2), tokio::fs::metadata(&mounted_file))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|m| m.len() == 0);
+
+        if !is_zero_byte {
+            return;
         }
 
         let local_dest = self
